@@ -43,7 +43,11 @@ pub fn disableIfRequested() void {
 
 fn shouldDisable() bool {
     if (builtin.target.os.tag == .windows) return false;
-    return std.c.getenv("LIGHTPANDA_DISABLE_CORE_DUMP") != null;
+    // Personal hardened build: a browser core can capture page contents,
+    // so suppression is the default. The upstream disable variable still
+    // wins; local debugging opts back in explicitly.
+    if (std.c.getenv("LIGHTPANDA_DISABLE_CORE_DUMP") != null) return true;
+    return std.c.getenv("LIGHTPANDA_ENABLE_CORE_DUMP") == null;
 }
 
 // Zeroes only the soft limit; that is what the kernel consults when deciding
@@ -60,10 +64,16 @@ const testing = @import("testing.zig");
 extern fn setenv(name: [*:0]u8, value: [*:0]u8, override: c_int) c_int;
 extern fn unsetenv(name: [*:0]u8) c_int;
 
-test "core_dump: disabled only when the env var is set" {
+test "core_dump: disabled by default, opt back in with the env var" {
     _ = unsetenv(@constCast("LIGHTPANDA_DISABLE_CORE_DUMP"));
+    _ = unsetenv(@constCast("LIGHTPANDA_ENABLE_CORE_DUMP"));
+    try testing.expectEqual(true, shouldDisable());
+
+    _ = setenv(@constCast("LIGHTPANDA_ENABLE_CORE_DUMP"), @constCast(""), 1);
+    defer _ = unsetenv(@constCast("LIGHTPANDA_ENABLE_CORE_DUMP"));
     try testing.expectEqual(false, shouldDisable());
 
+    // The disable variable wins over the enable variable.
     _ = setenv(@constCast("LIGHTPANDA_DISABLE_CORE_DUMP"), @constCast(""), 1);
     defer _ = unsetenv(@constCast("LIGHTPANDA_DISABLE_CORE_DUMP"));
     try testing.expectEqual(true, shouldDisable());

@@ -468,7 +468,10 @@
     \\  --block-private-networks
     \\          Block HTTP requests to private/internal IP addresses after DNS
     \\          resolution.
-    \\          Defaults to false.
+    \\          Defaults to true in this personal hardened build.
+    \\  --allow-private-networks
+    \\          Opt out of the default private-network blocking, for
+    \\          deliberately browsing localhost/LAN targets.
     \\  --ca-cert <PATH>
     \\          Load TLS root certificates from a PEM file. Can be passed
     \\          multiple times. When any --ca-cert or --ca-path is given, the

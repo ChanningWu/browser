@@ -294,6 +294,10 @@ const CommonOptions = .{
     .{ .name = "locale", .type = [:0]const u8, .default = HttpHeaders.default_locale, .validator = localeValidator },
     .{ .name = "timezone", .type = ?[:0]const u8, .validator = timezoneValidator },
     .{ .name = "block_private_networks", .type = bool },
+    // Personal hardened build: private networks are blocked by default
+    // (see blockPrivateNetworks); this is the explicit opt-out for
+    // deliberately browsing LAN/localhost targets.
+    .{ .name = "allow_private_networks", .type = bool },
     .{ .name = "block_cidrs", .type = ?[]const u8, .validator = accumulateValidator },
     .{ .name = "block_urls", .type = ?[]const u8, .validator = accumulateValidator },
     .{ .name = "adblock_lists", .type = ?[]const u8, .validator = accumulateValidator, .path = true },
@@ -546,7 +550,7 @@ pub const Commands = cli.Builder(.{
         .options = .{
             .{ .name = "provider", .type = ?AiProvider },
             .{ .name = "model", .type = ?[:0]const u8 },
-            .{ .name = "base_url", .type = ?[:0]const u8 },
+            .{ .name = "base_url", .type = ?[:0]const u8, .validator = baseUrlValidator },
             .{ .name = "system_prompt", .type = ?[:0]const u8 },
             .{ .name = "task", .type = ?[]const u8 },
             .{ .name = "temperature", .type = ?f32 },
@@ -650,7 +654,12 @@ pub fn interactive(self: *const Config) bool {
 
 pub fn tlsVerifyHost(self: *const Config) bool {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |*opts| !opts.insecure_disable_tls_host_verification,
+        // Personal hardened build: the CLI flag alone cannot turn off
+        // TLS host verification; the operator must also set
+        // LIGHTPANDA_ALLOW_INSECURE_TLS in the environment. Tests keep
+        // the upstream behavior for their local fixtures.
+        inline .serve, .fetch, .mcp, .agent => |*opts| !opts.insecure_disable_tls_host_verification or
+            !(lp.IS_TEST or std.c.getenv("LIGHTPANDA_ALLOW_INSECURE_TLS") != null),
         // `version --check` talks to the release endpoint; always verify.
         .version => true,
         else => unreachable,
@@ -1006,6 +1015,20 @@ fn isHostWildcard(host: []const u8) bool {
     return std.mem.eql(u8, host, "0.0.0.0") or std.mem.eql(u8, host, "::");
 }
 
+/// Personal hardened build: the CDP/WebDriver and HTTP MCP servers have
+/// no authentication, so binding beyond loopback requires an explicit
+/// operator opt-in in the environment, not just a --host flag.
+pub fn isLoopbackHost(host: []const u8) bool {
+    return std.mem.eql(u8, host, "localhost") or
+        std.mem.eql(u8, host, "::1") or
+        std.mem.startsWith(u8, host, "127.");
+}
+
+pub fn remoteBindAllowed(host: []const u8) bool {
+    return isLoopbackHost(host) or
+        std.c.getenv("LIGHTPANDA_ALLOW_REMOTE_BIND") != null;
+}
+
 pub fn webBotAuth(self: *const Config) ?WebBotAuthConfig {
     return switch (self.mode) {
         inline .serve, .fetch, .mcp, .agent => |*opts| WebBotAuthConfig{
@@ -1019,7 +1042,11 @@ pub fn webBotAuth(self: *const Config) ?WebBotAuthConfig {
 
 pub fn blockPrivateNetworks(self: *const Config) bool {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |*opts| opts.block_private_networks,
+        // Personal hardened build: block by default so a fetched page
+        // cannot probe the host's LAN or cloud metadata addresses.
+        // --allow-private-networks opts out; an explicit
+        // --block-private-networks wins over the opt-out.
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.block_private_networks or !opts.allow_private_networks,
         else => unreachable,
     };
 }
@@ -1525,6 +1552,51 @@ test "Config: advertiseHost preserves concrete host when not a wildcard" {
     try std.testing.expectEqualStrings("127.0.0.1", config.advertiseHost());
 }
 
+test "Config: personal hardened defaults block private networks" {
+    {
+        var config = try Config.init(std.testing.allocator, "test", .{ .serve = .{} });
+        defer config.deinit(std.testing.allocator);
+        try std.testing.expect(config.blockPrivateNetworks());
+    }
+    {
+        var config = try Config.init(std.testing.allocator, "test", .{ .serve = .{
+            .allow_private_networks = true,
+        } });
+        defer config.deinit(std.testing.allocator);
+        try std.testing.expect(!config.blockPrivateNetworks());
+    }
+    {
+        // An explicit block wins over the opt-out.
+        var config = try Config.init(std.testing.allocator, "test", .{ .serve = .{
+            .allow_private_networks = true,
+            .block_private_networks = true,
+        } });
+        defer config.deinit(std.testing.allocator);
+        try std.testing.expect(config.blockPrivateNetworks());
+    }
+}
+
+test "Config: isLoopbackHost" {
+    try std.testing.expect(isLoopbackHost("127.0.0.1"));
+    try std.testing.expect(isLoopbackHost("127.0.0.2"));
+    try std.testing.expect(isLoopbackHost("::1"));
+    try std.testing.expect(isLoopbackHost("localhost"));
+    try std.testing.expect(!isLoopbackHost("0.0.0.0"));
+    try std.testing.expect(!isLoopbackHost("192.168.1.5"));
+    try std.testing.expect(!isLoopbackHost("example.com"));
+}
+
+test "Config: validateBaseUrl requires https except loopback/LAN" {
+    try validateBaseUrl("https://api.example.com/v1");
+    try validateBaseUrl("http://localhost:11434/v1");
+    try validateBaseUrl("http://127.0.0.1:8080");
+    try validateBaseUrl("http://192.168.1.10:1234/v1");
+    try validateBaseUrl("http://172.16.0.5/v1");
+    try std.testing.expectError(error.InsecureBaseUrl, validateBaseUrl("http://api.example.com/v1"));
+    try std.testing.expectError(error.InsecureBaseUrl, validateBaseUrl("http://172.32.0.5/v1"));
+    try std.testing.expectError(error.InvalidScheme, validateBaseUrl("ftp://example.com"));
+}
+
 test "Config: parseArgs refuses a mozilla user-agent" {
     log.expectLog(&.{.app});
     const argv = [_][*:0]const u8{ "lightpanda", "fetch", "--user-agent", "mozilla/1.0" };
@@ -1955,6 +2027,35 @@ fn localeValidator(allocator: Allocator, args: *std.process.Args.Iterator, field
     const str = args.next() orelse return error.MissingArgument;
     validateLocale(str) catch |err| {
         log.fatal(.app, "invalid option value", .{ .arg = "--locale", .value = str, .err = err, .hint = "must be a BCP 47 tag such as en-US, de or zh-Hant-TW" });
+        return error.InvalidArgument;
+    };
+    field.* = try allocator.dupeSentinel(u8, str, 0);
+}
+
+/// Personal hardened build: an API key must never travel over plain
+/// http to a public host. https is always fine; http is only for
+/// loopback/LAN model servers (Ollama, llama.cpp, a LAN relay).
+pub fn validateBaseUrl(url: []const u8) !void {
+    if (std.mem.startsWith(u8, url, "https://")) return;
+    if (!std.mem.startsWith(u8, url, "http://")) return error.InvalidScheme;
+    const rest = url["http://".len..];
+    const host_end = std.mem.indexOfAny(u8, rest, "/:?#") orelse rest.len;
+    const host = rest[0..host_end];
+    if (isLoopbackHost(host)) return;
+    if (std.mem.startsWith(u8, host, "192.168.") or
+        std.mem.startsWith(u8, host, "10.")) return;
+    if (std.mem.startsWith(u8, host, "172.")) {
+        const dot = std.mem.indexOfScalar(u8, host[4..], '.') orelse return error.InsecureBaseUrl;
+        const second = std.fmt.parseInt(u8, host[4 .. 4 + dot], 10) catch return error.InsecureBaseUrl;
+        if (second >= 16 and second <= 31) return;
+    }
+    return error.InsecureBaseUrl;
+}
+
+fn baseUrlValidator(allocator: Allocator, args: *std.process.Args.Iterator, field: *?[:0]const u8) !void {
+    const str = args.next() orelse return error.MissingArgument;
+    validateBaseUrl(str) catch {
+        log.fatal(.app, "invalid option value", .{ .arg = "--base-url", .value = str, .hint = "must be https://, or http:// to localhost/LAN only" });
         return error.InvalidArgument;
     };
     field.* = try allocator.dupeSentinel(u8, str, 0);

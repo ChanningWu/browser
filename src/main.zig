@@ -129,6 +129,15 @@ fn run(allocator: Allocator, main_arena: Allocator, proc_args: std.process.Args)
 
     switch (args.mode) {
         .serve => |opts| {
+            // Personal hardened build: no unauthenticated remote bind
+            // without an explicit environment opt-in.
+            if (opts.unix_socket == null and !Config.remoteBindAllowed(args.serveHost())) {
+                log.fatal(.app, "refusing non-loopback bind", .{
+                    .host = args.serveHost(),
+                    .hint = "CDP/WebDriver has no authentication. Bind 127.0.0.1, use --unix-socket, or set LIGHTPANDA_ALLOW_REMOTE_BIND=1 if you really mean it.",
+                });
+                return error.InvalidArgument;
+            }
             log.debug(.app, "startup", .{ .mode = "serve", .snapshot = app.snapshot.fromEmbedded() });
             const address: lp.Server.Address = if (opts.unix_socket) |path| .{ .unix = path } else .{
                 .ip = std.Io.net.IpAddress.parse(args.serveHost(), args.port()) catch |err| {
@@ -256,6 +265,14 @@ fn run(allocator: Allocator, main_arena: Allocator, proc_args: std.process.Args)
             if (opts.port) |port| {
                 if (opts.cdp_port != null) {
                     log.fatal(.mcp, "port conflicts with cdp-port", .{ .hint = "both need the main thread for their accept loop" });
+                    return error.InvalidArgument;
+                }
+                // Personal hardened build: see the serve bind gate.
+                if (!Config.remoteBindAllowed(opts.host)) {
+                    log.fatal(.mcp, "refusing non-loopback bind", .{
+                        .host = opts.host,
+                        .hint = "HTTP MCP has no authentication. Bind 127.0.0.1 or set LIGHTPANDA_ALLOW_REMOTE_BIND=1 if you really mean it.",
+                    });
                     return error.InvalidArgument;
                 }
                 const address = std.Io.net.IpAddress.parse(opts.host, port) catch |err| {

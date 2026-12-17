@@ -674,6 +674,9 @@ test "tests:beforeAll" {
     test_config = try Config.init(test_allocator, "test", .{
         .serve = .{
             .insecure_disable_tls_host_verification = true,
+            // Personal hardened build blocks private networks by
+            // default; the test fixtures live on loopback.
+            .allow_private_networks = true,
             .user_agent_suffix = "internal-tester",
             .ws_max_concurrent = 50,
             .http_max_host_open = 16,

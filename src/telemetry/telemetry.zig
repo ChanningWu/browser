@@ -13,7 +13,13 @@ pub fn isDisabled() bool {
         return true;
     }
 
-    return std.c.getenv("LIGHTPANDA_DISABLE_TELEMETRY") != null;
+    // Personal hardened build: telemetry (and crash reports, which share
+    // this gate) are opt-in, not opt-out. The upstream disable variable
+    // still wins over the enable variable.
+    if (std.c.getenv("LIGHTPANDA_DISABLE_TELEMETRY") != null) {
+        return true;
+    }
+    return std.c.getenv("LIGHTPANDA_ENABLE_TELEMETRY") == null;
 }
 
 pub const Telemetry = TelemetryT(@import("lightpanda.zig"));
